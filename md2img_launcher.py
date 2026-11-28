@@ -1012,6 +1012,25 @@ def interactive(args):
 
 
 # ─────────────────────────────── 任务参数解析
+def _load_prompt_overrides(path):
+    """读取面板传来的正文覆盖表（{rel: text}）；读不到就当没有，绝不因此让任务失败。"""
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            warn("--prompts-json 顶层不是对象，忽略")
+            return {}
+        return {str(k): str(v) for k, v in data.items() if isinstance(v, str) and v.strip()}
+    except FileNotFoundError:
+        warn("--prompts-json 文件不存在：%s" % path)
+        return {}
+    except Exception as exc:
+        warn("--prompts-json 解析失败（%s），按文件原文处理" % exc)
+        return {}
+
+
 def build_jobs(files, cfg, args):
     """把「文件 + YAML 头部 + 命令行 + 交互回答」合成每个任务的最终参数。
 
@@ -1019,10 +1038,17 @@ def build_jobs(files, cfg, args):
     """
     jobs = []
     use_meta = cfg.get("use_meta", True)
+    # 面板里改过的正文：{rel: text} 优先于文件内容（不写回用户的 md）
+    overrides = _load_prompt_overrides(getattr(args, "prompts_json", None))
     for f in files:
         meta = (f.get("meta") or {}) if use_meta else {}
-        text = f.get("text")
-        if text is None or getattr(args, "raw_md", False):
+        edited = f["rel"] in overrides
+        text = overrides.get(f["rel"])
+        if edited:
+            info("%s 使用面板里改过的提示词（%d 字）" % (f["rel"], len(text)))
+        else:
+            text = f.get("text")
+        if text is None or (getattr(args, "raw_md", False) and not edited):
             text, meta2, raw_len, clean_len = read_prompt_file(
                 f["path"], clean=not getattr(args, "raw_md", False))
             if not meta:
@@ -1426,6 +1452,9 @@ def main():
     ap.add_argument("--list", action="store_true", help="只列出文件夹里的提示词文件")
     ap.add_argument("--scan-json", action="store_true",
                     help="只把目录扫描结果按 JSON 打印后退出（给 DSH 插件等调用方用）")
+    ap.add_argument("--prompts-json", default=None,
+                    help="正文覆盖表：JSON 文件 {相对路径: 提示词文本}；给在面板里改过提示词的调用方用，"
+                         "不写回原 md 文件")
     ap.add_argument("--json-events", action="store_true",
                     help="stdout 只输出 JSON Lines 事件，人可读输出改走 stderr")
     ap.add_argument("--dry-run", action="store_true", help="只打印工作流，不提交")
@@ -1452,7 +1481,7 @@ def main():
         found = scan_prompts(args.dir)
         emit("scan", dir=args.dir, count=len(found), files=[
             {"path": f["path"], "rel": f["rel"], "size": f["size"], "head": f["head"],
-             "badge": f["badge"], "meta": f["meta"]} for f in found])
+             "badge": f["badge"], "meta": f["meta"], "text": f["text"]} for f in found])
         return 0
 
     # ── 后端开关（给 bat / 快捷方式直接调）
