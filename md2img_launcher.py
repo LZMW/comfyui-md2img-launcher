@@ -1433,7 +1433,8 @@ def main():
     setup_console()
     ap = argparse.ArgumentParser(description="提示词文件 → Qwen-Image 2.1 出图（小白启动器）")
     ap.add_argument("--dir", help="提示词文件夹")
-    ap.add_argument("--file", help="直接指定一个提示词文件（相对 --dir 或绝对路径）")
+    ap.add_argument("--file", action="append",
+                    help="直接指定提示词文件（相对 --dir 或绝对路径）；可重复，顺序即出图顺序")
     ap.add_argument("--all", action="store_true", help="跑文件夹里所有提示词文件")
     ap.add_argument("--width", type=int, help="输出宽")
     ap.add_argument("--height", type=int, help="输出高")
@@ -1516,20 +1517,27 @@ def main():
         if not os.path.isdir(base):
             die("文件夹不存在：%s" % base)
         if args.file:
-            path = args.file if os.path.isabs(args.file) else os.path.join(base, args.file)
-            if not os.path.isfile(path):
-                # 容错：按文件名模糊找
-                found = scan_prompts(base)
-                hit = [f for f in found if os.path.basename(f["path"]) == args.file
-                       or f["rel"].lower() == args.file.lower()]
-                if not hit:
-                    die("找不到这个文件：%s" % args.file)
-                path = hit[0]["path"]
-            text, meta, _, _ = read_prompt_file(path)
-            files = [{"path": path, "rel": os.path.relpath(path, base),
-                      "size": os.path.getsize(path),
-                      "head": (text.split("\n", 1)[0] if text else "")[:38],
-                      "meta": meta, "badge": meta_badge(meta), "text": text}]
+            # --file 可重复，顺序即出图顺序（面板的队列靠这个兑现顺序与子集）
+            files = []
+            seen = set()
+            for name in args.file:
+                path = name if os.path.isabs(name) else os.path.join(base, name)
+                if not os.path.isfile(path):
+                    found = scan_prompts(base)
+                    hit = [f for f in found if os.path.basename(f["path"]) == name
+                           or f["rel"].lower() == name.lower()]
+                    if not hit:
+                        die("找不到这个文件：%s" % name)
+                    path = hit[0]["path"]
+                rel = os.path.relpath(path, base)
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                text, meta, _, _ = read_prompt_file(path)
+                files.append({"path": path, "rel": rel,
+                              "size": os.path.getsize(path),
+                              "head": (text.split("\n", 1)[0] if text else "")[:38],
+                              "meta": meta, "badge": meta_badge(meta), "text": text})
         else:
             files = scan_prompts(base)
             if not files:
