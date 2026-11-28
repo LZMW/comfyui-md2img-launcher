@@ -27,12 +27,14 @@ md2img_launcher.py —— 提示词文件（.md/.txt）→ Qwen-Image 2.1 出图
 """
 
 import argparse
+import ctypes
 import http.client
 import json
 import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -47,6 +49,12 @@ INPUT_DIR = os.path.join(SHARED_ROOT, "input")
 OUTPUT_DIR = os.path.join(SHARED_ROOT, "output")
 LOG_DIR = os.path.join(SHARED_ROOT, "logs")
 BACKEND_LOG = os.path.join(LOG_DIR, "launcher_backend.log")
+
+# 资源预检阈值：ComfyUI + Qwen2.1 光是装进内存就要 ~20GB RAM + ~7GB 显存，出图时更高。
+PRE_MIN_FREE_RAM_GB = 30.0
+PRE_MIN_FREE_VRAM_MIB = 12_000
+# 本机常驻的本地推理引擎端口（探到就是「有人在抢内存和显存」的提示，判定本身只看数字）。
+INFERENCE_PORTS = ((8080, "Strata 推理引擎"), (17871, "llama-server"))
 
 COMFY_ROOT = os.environ.get("MD2IMG_COMFY_ROOT",
                             r"L:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI")
@@ -621,6 +629,119 @@ def listening_pids():
     return pids
 
 
+def _free_ram_gb():
+    """返回 (可用, 总量) 物理内存 GB（GiB）；取不到返回 None。"""
+    try:
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None
+        return st.ullAvailPhys / 1024 ** 3, st.ullTotalPhys / 1024 ** 3
+    except Exception:
+        return None
+
+
+def _gpu_free_mib():
+    """nvidia-smi 读每张卡的 (空闲, 总量) MiB；读不到（无卡/无命令）返回 None，按放行处理。"""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total,memory.used",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=8)
+        rows = []
+        for line in (proc.stdout or "").strip().splitlines():
+            total, used = [float(x) for x in line.split(",")]
+            rows.append((total - used, total))
+        return rows or None
+    except Exception:
+        return None
+
+
+def _ports_busy():
+    """探本地推理端口，返回「Strata 推理引擎 @ 127.0.0.1:8080」这样的说明串列表。"""
+    notes = []
+    for port, name in INFERENCE_PORTS:
+        try:
+            with socket.create_connection((HOST, port), timeout=0.3):
+                notes.append("%s @ %s:%d" % (name, HOST, port))
+        except OSError:
+            pass
+    return notes
+
+
+def _preflight_problems():
+    """采集资源实况并算出不满足项。返回 (problems, facts, ram, gpus, busy)。"""
+    ram = _free_ram_gb()
+    gpus = _gpu_free_mib()
+    busy = _ports_busy()
+    problems = []
+    facts = {"inference": busy}
+    if ram:
+        facts["ram_free_gb"] = round(ram[0], 1)
+        if ram[0] < PRE_MIN_FREE_RAM_GB:
+            problems.append("可用内存只剩 %.1f GB（ComfyUI + Qwen 2.1 光装载就要 ≥20 GB，阈值 %.0f GB）"
+                            % (ram[0], PRE_MIN_FREE_RAM_GB))
+    if gpus:
+        best_free = max(f for f, _t in gpus)
+        facts["vram_free_gb"] = round(best_free / 1024, 1)
+        if best_free < PRE_MIN_FREE_VRAM_MIB:
+            problems.append("空闲显存只剩 %.1f GB（ComfyUI 装载和出图需要 ~7 GB，阈值 %.0f GB）"
+                            % (best_free / 1024, PRE_MIN_FREE_VRAM_MIB / 1024))
+    return problems, facts, ram, gpus, busy
+
+
+def _print_preflight():
+    """--status 在后端没起时附一屏预检实况，给人和 agent 决策用。"""
+    problems, _facts, ram, gpus, busy = _preflight_problems()
+    if ram:
+        info("内存：可用 %.1f GB / 共 %.1f GB" % (ram[0], ram[1]))
+    for free, total in (gpus or []):
+        info("显存：可用 %.1f GB / 共 %.1f GB（nvidia-smi）" % (free / 1024, total / 1024))
+    if busy:
+        info("本地推理在线：%s" % "、".join(busy))
+    if problems:
+        warn("资源预检：不足以启动 ComfyUI")
+        for msg in problems:
+            info("    %s" % msg)
+    else:
+        ok("资源预检：可以启动 ComfyUI。")
+
+
+def preflight_backend(force=False):
+    """起后端前的资源预检。本机常态是本地推理占着几十 GB 内存和几乎全部显存，
+    这时候硬起 ComfyUI = 装载挂死 + 整机交换卡死，所以默认**阻断**而不是 warn。"""
+    problems, facts, _ram, _gpus, busy = _preflight_problems()
+    emit("preflight", ok=not problems, force=bool(force), **facts)
+    if not problems:
+        return True
+    if force:
+        warn("资源预检不通过，按 --force-start 强行继续：")
+        for msg in problems:
+            info("    %s" % msg)
+        return True
+    err("资源预检不通过，不启动 ComfyUI：")
+    for msg in problems:
+        info("    %s" % msg)
+    if busy:
+        info("在抢资源的本地推理：%s" % "、".join(busy))
+        info("最干净的解法：先关掉本地推理，再起 ComfyUI。")
+    info("确实要硬起就加 --force-start。")
+    return False
+
+
 def start_backend():
     """后台拉起 ComfyUI 后端（无窗口，日志写文件）。返回 True 表示是本次启动的。"""
     if not os.path.isfile(COMFY_PY):
@@ -1143,6 +1264,8 @@ def run(cfg, args):
     if args.dry_run:
         info("--dry-run：只打印工作流，不启动后端、不提交。")
     elif not server_ok():
+        if not preflight_backend(getattr(args, "force_start", False)):
+            die("没起后端（资源预检拦下）。先关本地推理，或加 --force-start。")
         info("ComfyUI 没在跑，正在后台启动…（首次加载约 1 分钟）")
         started_by_us = start_backend()
         if not wait_ready():
@@ -1288,6 +1411,8 @@ def print_status(detail=True):
         info("后端：运行中（v%s）  http://%s:%d" % (comfy_version() or "未知", HOST, PORT))
     else:
         info("后端：未启动")
+    if not up and detail:
+        _print_preflight()
     if not detail:
         return up
     if up:
@@ -1313,11 +1438,13 @@ def print_status(detail=True):
     return up
 
 
-def cmd_start():
+def cmd_start(force=False):
     """菜单用：启动后端并等到就绪。"""
     if server_ok():
         ok("ComfyUI 已经在跑了（v%s），不用重复启动。" % (comfy_version() or "未知"))
         return True
+    if not preflight_backend(force):
+        return False
     info("正在后台启动 ComfyUI…（首次加载约 1 分钟，不弹窗）")
     try:
         start_backend()
@@ -1402,7 +1529,7 @@ def main_menu(args):
         if up:
             print("  后端：运行中（v%s）" % (comfy_version() or "未知"))
         else:
-            print("  后端：未启动      出图会自动拉起，也可以先选 2 手动启动")
+            print("  后端：未启动      出图会自动拉起（起前做资源预检，本地推理占着内存显存会拦下；非要起就输 2f）")
         hr("═")
         for key, text in MENU_ITEMS:
             print("   %s) %s" % (key, text))
@@ -1427,9 +1554,9 @@ def main_menu(args):
                 print()
                 info("本次出图中断，回到菜单（后端没动）。")
             continue
-        if sel == "2":
+        if sel in ("2", "2f"):
             print()
-            cmd_start()
+            cmd_start(force=(sel == "2f"))
         elif sel == "3":
             print()
             cmd_stop()
@@ -1479,6 +1606,8 @@ def main():
     ap.add_argument("--keep-open", action="store_true", help="结束时不问关不关 ComfyUI")
     ap.add_argument("--close-backend", action="store_true", help="结束时默认关掉 ComfyUI")
     ap.add_argument("--start", action="store_true", help="只启动 ComfyUI 后端，然后退出")
+    ap.add_argument("--force-start", action="store_true",
+                    help="跳过资源预检，强行启动 ComfyUI（本地推理还开着时用，两边会抢内存）")
     ap.add_argument("--stop", action="store_true", help="只关闭 ComfyUI 后端，然后退出")
     ap.add_argument("--status", action="store_true", help="只打印后端状态，然后退出")
     ap.add_argument("-y", "--yes", action="store_true", help="跳过确认（命令行批量用）")
@@ -1507,7 +1636,7 @@ def main():
     if args.status:
         return 0 if print_status() else 1
     if args.start:
-        return 0 if cmd_start() else 1
+        return 0 if cmd_start(args.force_start) else 1
     if args.stop:
         return 0 if cmd_stop() else 1
 
