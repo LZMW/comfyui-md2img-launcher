@@ -11,3 +11,4 @@ output/
 参考图收藏夹/
 .md2img-refs/
 .md2img-tmp/
+*.bak

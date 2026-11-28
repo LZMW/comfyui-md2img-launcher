@@ -228,12 +228,13 @@ def scan_prompts(folder):
             except OSError:
                 size = 0
             try:
-                text, meta, _, _ = read_prompt_file(path)
+                text, raw_body, meta, _ = read_prompt_parts(path)
             except OSError:
-                text, meta = "", {}
+                text, raw_body, meta = "", "", {}
             head = (text.split("\n", 1)[0] if text else "").strip()[:38]
             found.append({"path": path, "rel": rel, "size": size, "head": head,
-                          "meta": meta, "badge": meta_badge(meta), "text": text})
+                          "meta": meta, "badge": meta_badge(meta),
+                          "text": text, "raw": raw_body})
     found.sort(key=lambda x: x["rel"].lower())
     return found
 
@@ -475,13 +476,26 @@ def meta_has_any(meta):
 
 
 def read_prompt_file(path, clean=True):
-    """读提示词文件，拆出 (正文, 头部设定, 原始字数, 清洗后字数)。"""
+    """读提示词文件，拆出 (正文, 头部设定, 原始字数, 返回字数)。
+
+    clean=False 时返回未经 markdown 清洗的正文（面板编辑用，写回才能无损）。
+    """
+    cleaned, raw_body, meta, raw_len = read_prompt_parts(path)
+    text = cleaned if clean else raw_body
+    return text, meta, raw_len, len(text)
+
+
+def read_prompt_parts(path):
+    """返回 (清洗后正文, 原始正文, 头部设定, 原文字数)。
+
+    「原始正文」= 去掉 frontmatter 之后一个字符都没动的正文，供面板就地编辑并
+    写回文件：清洗过的文本丢了 markdown 符号与 H1，存回去等于破坏原稿。
+    """
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         raw = fh.read()
     raw_meta, body = parse_frontmatter(raw)
     meta = normalize_meta(raw_meta)
-    text = clean_markdown(body, drop_first_h1=True) if clean else body.strip()
-    return text, meta, len(raw), len(text)
+    return clean_markdown(body, drop_first_h1=True), body.strip(), meta, len(raw)
 
 
 def safe_prefix(path):
@@ -1045,6 +1059,9 @@ def build_jobs(files, cfg, args):
         edited = f["rel"] in overrides
         text = overrides.get(f["rel"])
         if edited:
+            # 面板编辑的是「原始正文」（保留 markdown），这里按文件的同一套规则清洗
+            if not getattr(args, "raw_md", False):
+                text = clean_markdown(text, drop_first_h1=True)
             info("%s 使用面板里改过的提示词（%d 字）" % (f["rel"], len(text)))
         else:
             text = f.get("text")
@@ -1482,7 +1499,8 @@ def main():
         found = scan_prompts(args.dir)
         emit("scan", dir=args.dir, count=len(found), files=[
             {"path": f["path"], "rel": f["rel"], "size": f["size"], "head": f["head"],
-             "badge": f["badge"], "meta": f["meta"], "text": f["text"]} for f in found])
+             "badge": f["badge"], "meta": f["meta"], "text": f["text"],
+             "raw": f.get("raw", "")} for f in found])
         return 0
 
     # ── 后端开关（给 bat / 快捷方式直接调）
@@ -1533,11 +1551,12 @@ def main():
                 if rel in seen:
                     continue
                 seen.add(rel)
-                text, meta, _, _ = read_prompt_file(path)
+                text, raw_body, meta, _ = read_prompt_parts(path)
                 files.append({"path": path, "rel": rel,
                               "size": os.path.getsize(path),
                               "head": (text.split("\n", 1)[0] if text else "")[:38],
-                              "meta": meta, "badge": meta_badge(meta), "text": text})
+                              "meta": meta, "badge": meta_badge(meta),
+                              "text": text, "raw": raw_body})
         else:
             files = scan_prompts(base)
             if not files:
