@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+output/
+*.png
+*.jpg
+!示例提示词/*.md
