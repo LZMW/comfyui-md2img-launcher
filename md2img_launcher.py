@@ -108,6 +108,26 @@ def hr(char="─", width=64):
     print(char * width)
 
 
+# ─────────────────────────────── 机器可读输出（给 DSH 插件等外部调用方）
+# --json-events 时：stdout 只走 JSON Lines 事件，人看的输出整体改到 stderr。
+_EVENTS_OUT = {"stream": None}
+
+
+def emit(event, **data):
+    """输出一行 JSON 事件；没开 --json-events 时是空操作。"""
+    if _EVENTS_OUT["stream"] is None:
+        return
+    payload = {"event": event}
+    payload.update(data)
+    print(json.dumps(payload, ensure_ascii=False), file=_EVENTS_OUT["stream"], flush=True)
+
+
+def enable_json_events():
+    """把 stdout 让给事件流，人类可读输出改走 stderr。"""
+    _EVENTS_OUT["stream"] = sys.stdout
+    sys.stdout = sys.stderr
+
+
 def title(text):
     print()
     hr("═")
@@ -625,13 +645,16 @@ def wait_ready(timeout=420):
     while time.time() - t0 < timeout:
         if server_ok(timeout=3):
             ok("ComfyUI 已就绪（%.0f 秒）" % (time.time() - t0))
+            emit("backend_ready", seconds=round(time.time() - t0, 1))
             return True
         elapsed = int(time.time() - t0)
         if elapsed // 10 != last:
             last = elapsed // 10
             print("  [%ss] 等待后端加载…" % elapsed, flush=True)
+            emit("backend_wait", elapsed=elapsed)
         time.sleep(2)
     warn("等了 %d 秒后端还没就绪，最近的日志：" % timeout)
+    emit("backend_failed", elapsed=timeout, tail=tail_backend_log(20)[-2000:])
     tail = tail_backend_log()
     if tail:
         hr()
@@ -644,6 +667,7 @@ def stop_backend():
     pids = listening_pids()
     if not pids:
         info("后端本来就没在跑。")
+        emit("backend_stopped", already=True)
         return True
     for pid in pids:
         subprocess.run(["taskkill", "/PID", pid, "/T", "/F"], capture_output=True,
@@ -653,6 +677,7 @@ def stop_backend():
         warn("端口 %d 还没释放，可能有别的进程占着。" % PORT)
         return False
     ok("ComfyUI 已关闭，端口 %d 已释放。" % PORT)
+    emit("backend_stopped")
     return True
 
 
@@ -800,8 +825,10 @@ def wait_for(prompt_id, timeout, expect_sec=None):
             last_tick = elapsed // 15
             if expect_sec:
                 print("  [%ds / 预计 %ds] 生成中…" % (elapsed, expect_sec), flush=True)
+                emit("shot_progress", elapsed=elapsed, expect=expect_sec)
             else:
                 print("  [%ds] 生成中…" % elapsed, flush=True)
+            emit("shot_progress", elapsed=elapsed, expect=expect_sec)
         time.sleep(3)
     return "timeout", [], "等待超时（%ds）" % timeout
 
@@ -1088,6 +1115,11 @@ def run(cfg, args):
         len(jobs), total_shots, "（其中 %d 个编辑图任务）" % edit_n if edit_n else ""))
     hr("═")
 
+    emit("job_start", total=total_shots, jobs=[
+        {"rel": j["rel"], "mode": j["mode"], "width": j["width"], "height": j["height"],
+         "batch": j["batch"], "refs": len(j["ref_paths"]), "uncensored": j["uncensored"]}
+        for j in jobs])
+
     results = []
     first = True
     aborted = False
@@ -1112,6 +1144,9 @@ def run(cfg, args):
             print("  ── [%d/%d] %s   seed=%s%s" % (
                 done_shots, total_shots, tag, seed,
                 "   编辑图 · 尺寸跟随参考图" if job["mode"] == MODE_EDIT else ""))
+            emit("shot_start", index=done_shots, total=total_shots, rel=job["rel"],
+                 seed=seed, mode=job["mode"], width=w, height=h,
+                 batch=job["batch"], refs=len(job["refs"]))
             wf = build_workflow(job["text"], w, h, seed, job["prefix"],
                                 refs=job["refs"], uncensored=job["uncensored"],
                                 loras=cfg.get("loras"), mode=job["mode"],
@@ -1137,6 +1172,9 @@ def run(cfg, args):
                                                  expect_sec=expect + (LOAD_OVERHEAD if first else 0))
             first = False
             dur = time.time() - t0
+            emit("shot_done", index=done_shots, total=total_shots, rel=job["rel"],
+                 status=status, seconds=round(dur, 1), files=out_files,
+                 detail=(detail or "")[:400])
             if status == "success":
                 sizes = []
                 for f in out_files:
@@ -1170,6 +1208,9 @@ def run(cfg, args):
         ok("成功 %d 张，文件在：%s" % (len(all_files), OUTPUT_DIR))
         for f in all_files:
             print("      " + os.path.basename(f))
+    emit("job_end", total=total_shots, ok=len(good), failed=len(results) - len(good),
+         files=[{"name": os.path.basename(f), "path": f} for f in all_files],
+         output_dir=OUTPUT_DIR)
     if args.dry_run:
         return
 
@@ -1383,6 +1424,10 @@ def main():
     ap.add_argument("--no-truncate", action="store_true")
     ap.add_argument("--timeout", type=int, default=3600, help="单张等待上限（秒）")
     ap.add_argument("--list", action="store_true", help="只列出文件夹里的提示词文件")
+    ap.add_argument("--scan-json", action="store_true",
+                    help="只把目录扫描结果按 JSON 打印后退出（给 DSH 插件等调用方用）")
+    ap.add_argument("--json-events", action="store_true",
+                    help="stdout 只输出 JSON Lines 事件，人可读输出改走 stderr")
     ap.add_argument("--dry-run", action="store_true", help="只打印工作流，不提交")
     ap.add_argument("--keep-open", action="store_true", help="结束时不问关不关 ComfyUI")
     ap.add_argument("--close-backend", action="store_true", help="结束时默认关掉 ComfyUI")
@@ -1391,6 +1436,24 @@ def main():
     ap.add_argument("--status", action="store_true", help="只打印后端状态，然后退出")
     ap.add_argument("-y", "--yes", action="store_true", help="跳过确认（命令行批量用）")
     args = ap.parse_args()
+
+    # 开了事件流就把 stdout 让出去（后面所有 print 走 stderr）
+    if args.json_events or args.scan_json:
+        enable_json_events()
+
+    # --scan-json：只扫描目录，机器可读结果给调用方
+    if args.scan_json:
+        if not args.dir:
+            emit("error", message="--scan-json 需要配合 --dir")
+            return 2
+        if not os.path.isdir(args.dir):
+            emit("error", message="文件夹不存在：%s" % args.dir)
+            return 2
+        found = scan_prompts(args.dir)
+        emit("scan", dir=args.dir, count=len(found), files=[
+            {"path": f["path"], "rel": f["rel"], "size": f["size"], "head": f["head"],
+             "badge": f["badge"], "meta": f["meta"]} for f in found])
+        return 0
 
     # ── 后端开关（给 bat / 快捷方式直接调）
     if args.status:
